@@ -1,0 +1,19 @@
+{
+  "class_names": [
+    "100_p",
+    "10_p",
+    "200_p",
+    "20_p",
+    "50_p",
+    "5_p"
+  ],
+  "input_size": [
+    224,
+    224
+  ],
+  "pixel_range": [
+    0,
+    255
+  ],
+  "notes": "MobileNetV2 trained on EGP denominations"
+}
