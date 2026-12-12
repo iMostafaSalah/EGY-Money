@@ -72,12 +72,19 @@ async function getReferenceTemplates(): Promise<{ id: string; signature: number[
           const signature = computeVisualSignature(cropped);
           const structuralSig = computeStructuralSignature(cropped);
           return signature.length ? { id: item.id, signature, structuralSig } : null;
-        } catch {
+        } catch (err) {
+          console.error(`[tfjsClassifier] Failed to load reference template ${item.url}:`, err);
           return null;
         }
       }),
     );
-    return results.filter((r): r is { id: string; signature: number[]; structuralSig: number[] } => r !== null);
+    const valid = results.filter((r): r is { id: string; signature: number[]; structuralSig: number[] } => r !== null);
+    if (valid.length < referenceManifest.length) {
+      console.error(
+        `[tfjsClassifier] Loaded ${valid.length}/${referenceManifest.length} reference templates; missing templates may degrade paper-note classification.`,
+      );
+    }
+    return valid;
   })();
   const loaded = await refTemplatesPromise;
   if (!loaded.length) refTemplatesPromise = undefined;
@@ -115,8 +122,20 @@ async function getModel(): Promise<ModelBundle | null> {
     modelPromise = (async () => {
       try {
         lastModelError = '';
-        const response=await fetch(MODEL_URL);if(!response.ok||!(response.headers.get('content-type')??'').includes('json')){lastModelError=`model.json HTTP ${response.status}`;return null;}
-        const labelResponse=await fetch(LABELS_URL);if(!labelResponse.ok){lastModelError=`labels.json HTTP ${labelResponse.status}`;return null;}
+        const response = await fetch(MODEL_URL);
+        const modelCt = response.headers.get('content-type') ?? '';
+        if (!response.ok || !modelCt.includes('json')) {
+          lastModelError = `model.json HTTP ${response.status} (${modelCt || 'unknown content-type'})`;
+          console.error(`[tfjsClassifier] ${lastModelError} at ${MODEL_URL}`);
+          return null;
+        }
+        const labelResponse = await fetch(LABELS_URL);
+        const labelCt = labelResponse.headers.get('content-type') ?? '';
+        if (!labelResponse.ok || !labelCt.includes('json')) {
+          lastModelError = `labels.json HTTP ${labelResponse.status} (${labelCt || 'unknown content-type'})`;
+          console.error(`[tfjsClassifier] ${lastModelError} at ${LABELS_URL}`);
+          return null;
+        }
         const labelJson: unknown=await labelResponse.json();
         const labels=parseModelLabels(labelJson);
         const rawSize=(labelJson && typeof labelJson === 'object' && 'input_size' in labelJson && Array.isArray((labelJson as {input_size?:unknown}).input_size)) ? (labelJson as {input_size:number[]}).input_size : [224,224];
@@ -132,7 +151,7 @@ async function getModel(): Promise<ModelBundle | null> {
         return {model,labels,inputSize};
       } catch (err) {
         lastModelError = err instanceof Error ? err.message : String(err);
-        console.warn('TF.js model load failed, falling back to heuristic:', err);
+        console.error('[tfjsClassifier] TF.js model load failed, falling back to heuristic:', err);
         modelPromise = undefined;
         return null;
       }
