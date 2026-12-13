@@ -40,6 +40,7 @@ interface AudioPrediction {
   substrate: string;
   confidence: number;
   source: 'model' | 'heuristic';
+  engine: 'yolo' | 'tfjs';
   modelError?: string;
   previewUrl: string;
   message: string;
@@ -157,6 +158,7 @@ function AudioAssistantPage() {
           substrate,
           confidence: classification.confidence,
           source: classification.source,
+          engine: 'tfjs',
           ...(classification.modelError ? { modelError: classification.modelError } : {}),
           previewUrl,
           message,
@@ -187,6 +189,7 @@ function AudioAssistantPage() {
           substrate: `${detected.notes.length} عملات`,
           confidence: primary.confidence,
           source: primary.source,
+          engine: primary.engine,
           ...(primary.modelError ? { modelError: primary.modelError } : {}),
           previewUrl,
           message,
@@ -209,6 +212,7 @@ function AudioAssistantPage() {
           substrate: primary.substrate,
           confidence: primary.confidence,
           source: primary.source,
+          engine: primary.engine,
           ...(primary.modelError ? { modelError: primary.modelError } : {}),
           previewUrl,
           message,
@@ -399,8 +403,12 @@ function AudioAssistantPage() {
               className="audio-preview-img"
             />
             <span className={`audio-engine-badge ${result.source}`}>
-              {result.source === 'model' ? 'نموذج TF.js + المراجع' : 'التحليل البصري'}:{' '}
-              {Math.round(result.confidence * 100)}%
+              {result.source === 'model'
+                ? result.engine === 'yolo'
+                  ? 'نموذج YOLO ONNX'
+                  : 'نموذج TF.js + المراجع'
+                : 'التحليل البصري'}
+              : {Math.round(result.confidence * 100)}%
             </span>
             {result.modelError && (
               <div className="error-message" role="status">

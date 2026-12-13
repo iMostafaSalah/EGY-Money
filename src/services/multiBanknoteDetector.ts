@@ -6,6 +6,12 @@ import {
 } from './genuineKnnMatcher';
 import { extractDenominationTextWithOcr, extractSerialPrefixWithOcr } from './serialOcr';
 import { classifyBanknoteWithTFJS, type Classification } from './tfjsClassifier';
+import {
+  detectBanknotesWithYolo,
+  pickBestYoloDetection,
+  yoloDetectionToClassification,
+  type YoloDetection,
+} from './yoloOnnxDetector';
 
 export interface BoundingBox {
   x: number;
@@ -20,6 +26,7 @@ export interface DetectedNoteItem {
   substrate: string;
   confidence: number;
   source: 'model' | 'heuristic';
+  engine: 'yolo' | 'tfjs';
   modelError?: string;
   cropUrl?: string;
   box: BoundingBox;
@@ -1187,6 +1194,7 @@ function toDetectedItem(
   classification: Classification,
   box: BoundingBox,
   cropCanvas?: HTMLCanvasElement,
+  engine: 'yolo' | 'tfjs' = 'tfjs',
 ): DetectedNoteItem | null {
   const matched = banknotes.find((b) => b.id === classification.id);
   if (!matched) return null;
@@ -1197,6 +1205,7 @@ function toDetectedItem(
     substrate: matched.substrate === 'polymer' ? 'بوليمر' : 'ورقي',
     confidence: classification.confidence,
     source: classification.source,
+    engine,
     ...(classification.modelError ? { modelError: classification.modelError } : {}),
     ...(cropUrl ? { cropUrl } : {}),
     box,
@@ -1212,11 +1221,77 @@ function toDetectedItem(
   };
 }
 
+function toDetectedItemFromYolo(
+  detection: YoloDetection,
+  sourceCanvas: HTMLCanvasElement,
+): DetectedNoteItem | null {
+  const crop = cropBoxToCanvas(sourceCanvas, detection.box);
+  return toDetectedItem(yoloDetectionToClassification(detection), detection.box, crop, 'yolo');
+}
+
+/**
+ * Examiner-page helper: use the YOLO detector as the primary single-note
+ * classifier, trying the four cardinal orientations when the model finds
+ * nothing on the original frame (mobile photos are often rotated by 90°).
+ * TF.js is only used when YOLO is unavailable or yields no detection at all.
+ */
+export async function classifyBanknoteWithYolo(
+  canvas: HTMLCanvasElement,
+): Promise<Classification> {
+  const firstPass = await detectBanknotesWithYolo(canvas);
+  let best = firstPass.available ? pickBestYoloDetection(firstPass.detections) : null;
+
+  if (firstPass.available && !best) {
+    for (const angle of [90, 180, 270]) {
+      const rotated = deskewCanvasByAngle(canvas, angle);
+      if (rotated === canvas) continue;
+      const result = await detectBanknotesWithYolo(rotated);
+      const detection = pickBestYoloDetection(result.detections);
+      if (detection && (!best || detection.confidence > best.confidence)) {
+        best = detection;
+      }
+      if (best && best.confidence >= 0.6) break;
+    }
+  }
+
+  if (best) return yoloDetectionToClassification(best);
+
+  const fallback = await classifyBanknoteWithTFJS(canvas);
+  const reason = firstPass.available
+    ? 'لم يكتشف YOLO ورقة واضحة؛ تم الرجوع إلى مصنف TF.js الاحتياطي.'
+    : 'تعذر تحميل YOLO ONNX؛ تم الرجوع إلى مصنف TF.js الاحتياطي.';
+  return {
+    ...fallback,
+    note: `${reason} ${fallback.note}`,
+  };
+}
+
 export async function detectBanknotesPreservingSingle(
   canvas: HTMLCanvasElement,
   options?: { forceMultiNote?: boolean },
 ): Promise<MultiBanknoteDetectionResult> {
   const forceMulti = Boolean(options?.forceMultiNote);
+
+  // Primary detector: YOLOv8n ONNX. It handles single notes, multiple notes,
+  // angled notes and busy backgrounds far better than the handcrafted blob
+  // splitter below. The legacy pipeline is kept only as a fallback for
+  // browsers where the ONNX/WASM runtime cannot initialise.
+  const yolo = await detectBanknotesWithYolo(canvas);
+  if (yolo.available && yolo.detections.length) {
+    const items = yolo.detections
+      .map((detection) => toDetectedItemFromYolo(detection, canvas))
+      .filter((item): item is DetectedNoteItem => item !== null)
+      .filter((item) => item.confidence >= 0.38);
+    if (items.length) {
+      const deduped = suppressOverlappingBoxes(items, 0.45);
+      return {
+        notes: deduped,
+        totalEgp: sumDetectedBanknotes(deduped),
+        isMultiNote: deduped.length > 1,
+      };
+    }
+  }
+
   const components = detectSeparatedForegroundComponents(canvas);
 
   let candidateBoxes: BoundingBox[] = [];

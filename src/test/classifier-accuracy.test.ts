@@ -113,5 +113,8 @@ print(json.dumps(out))
 
       expect(fused[0]?.id).toBe(sample.id);
     }
-  }, 60000);
+    // This test boots Python/PIL and TensorFlow.js from scratch. On slower or
+    // memory-constrained CI workers it can take 60–120s, so keep a generous
+    // timeout that still fails on a real hang.
+  }, 180000);
 });

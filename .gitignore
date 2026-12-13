@@ -10,3 +10,4 @@ build/
 .tanstack/
 coverage/
 *.log
+*.pt
