@@ -10,6 +10,7 @@ import {
 } from '@/components/forensics/shared';
 import { banknotes } from '@/data/cbeDatabase';
 import { getReferenceImages } from '@/data/referenceManifest';
+import { WideCameraCapture } from '@/components/forensics/WideCameraCapture';
 import { fetchReferenceFile } from '@/services/canvasForensics';
 import { classifyBanknoteWithTFJS } from '@/services/tfjsClassifier';
 import {
@@ -99,6 +100,7 @@ function AudioAssistantPage() {
   const [error, setError] = useState('');
   const [activeRefId, setActiveRefId] = useState<string | null>(null);
   const [multiNoteMode, setMultiNoteMode] = useState(false);
+  const [cameraOpen, setCameraOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const previewRef = useRef<string | null>(null);
 
@@ -349,6 +351,19 @@ function AudioAssistantPage() {
           {busy ? 'جارٍ التعرف على الفئة…' : 'التقاط أو اختيار صورة العملة'}
         </button>
 
+        <button
+          type="button"
+          className="secondary-button low-vision-action"
+          disabled={busy}
+          onClick={() => {
+            triggerHaptic();
+            setCameraOpen(true);
+          }}
+        >
+          <Camera size={24} />
+          التقاط صورة العملة بالكاميرا (إطار عريض)
+        </button>
+
         <div className="multi-mode-row">
           <button
             type="button"
@@ -511,6 +526,18 @@ function AudioAssistantPage() {
         </div>
       </section>
       <Limitations />
+      {cameraOpen && (
+        <WideCameraCapture
+          title="التقاط صورة العملة بالكاميرا"
+          hint="ضع الورقة النقدية أفقيًا داخل الإطار العريض، واقترب حتى تملأ الورقة العرض مع هامش صغير."
+          busy={busy}
+          onClose={() => setCameraOpen(false)}
+          onCapture={async (file) => {
+            setCameraOpen(false);
+            await runPrediction(file, null);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -73,7 +73,19 @@ export interface YoloDetection {
 export interface YoloDetectionResult {
   detections: YoloDetection[];
   available: boolean;
+  /**
+   * Highest class score seen in the raw output, even when it stays below the
+   * acceptance threshold. This is what makes a silent fallback diagnosable:
+   * "0 detections (maxConf=0.31)" means the model ran but was not confident,
+   * while "0 detections (maxConf=0.000)" usually means a broken preprocessing.
+   */
+  maxConfidence: number;
   error?: string;
+}
+
+export interface YoloParseResult {
+  detections: YoloDetection[];
+  maxConfidence: number;
 }
 
 export interface LetterboxMeta {
@@ -146,7 +158,7 @@ function yoloBoxIoU(a: YoloBox, b: YoloBox): number {
   return union > 0 ? inter / union : 0;
 }
 
-export function parseYoloDetections(
+export function parseYoloDetectionsWithStats(
   outputData: Float32Array,
   meta: Pick<LetterboxMeta, 'scale' | 'dx' | 'dy' | 'origW' | 'origH'>,
   options?: {
@@ -155,16 +167,19 @@ export function parseYoloDetections(
     numClasses?: number;
     numAnchors?: number;
   },
-): YoloDetection[] {
+): YoloParseResult {
   const confThresh = options?.confidenceThreshold ?? YOLO_CONFIDENCE_THRESHOLD;
   const iouThresh = options?.iouThreshold ?? YOLO_IOU_THRESHOLD;
   const numClasses = options?.numClasses ?? YOLO_NUM_CLASSES;
   const numAnchors = options?.numAnchors ?? YOLO_NUM_ANCHORS;
 
-  if (outputData.length < (4 + numClasses) * numAnchors) return [];
+  if (outputData.length < (4 + numClasses) * numAnchors) {
+    return { detections: [], maxConfidence: 0 };
+  }
 
   const raw: YoloDetection[] = [];
   const { scale, dx, dy, origW, origH } = meta;
+  let maxConfidence = 0;
 
   for (let a = 0; a < numAnchors; a++) {
     let bestClassId = -1;
@@ -177,6 +192,9 @@ export function parseYoloDetections(
       }
     }
 
+    if (bestClassId >= 0 && Number.isFinite(bestScore) && bestScore > maxConfidence) {
+      maxConfidence = bestScore;
+    }
     if (bestScore < confThresh || bestClassId < 0) continue;
     const classMeta = YOLO_CLASS_MAP[bestClassId];
     if (!classMeta) continue;
@@ -235,7 +253,21 @@ export function parseYoloDetections(
       kept.push(det);
     }
   }
-  return kept;
+  return { detections: kept, maxConfidence };
+}
+
+/** Backwards-compatible wrapper returning only the accepted detections. */
+export function parseYoloDetections(
+  outputData: Float32Array,
+  meta: Pick<LetterboxMeta, 'scale' | 'dx' | 'dy' | 'origW' | 'origH'>,
+  options?: {
+    confidenceThreshold?: number;
+    iouThreshold?: number;
+    numClasses?: number;
+    numAnchors?: number;
+  },
+): YoloDetection[] {
+  return parseYoloDetectionsWithStats(outputData, meta, options).detections;
 }
 
 /** Pick the detection that best represents the main note in a single-note photo. */
@@ -260,6 +292,7 @@ export function yoloDetectionToClassification(det: YoloDetection): Classificatio
     confidence: det.confidence,
     probabilities: det.probabilities,
     source: 'model',
+    engine: 'yolo',
     note: `YOLOv8n ONNX — ${det.label}. النسب درجات ثقة نسبية للنموذج وليست إثباتًا للأصالة.`,
   };
 }
@@ -273,7 +306,9 @@ async function getYoloSession(): Promise<import('onnxruntime-web').InferenceSess
         const ort = await import('onnxruntime-web/wasm');
 
         // Vercel does not send COOP/COEP headers, so SharedArrayBuffer is not
-        // available. Single-threaded WASM keeps onnxruntime-web working there.
+        // available. Single-threaded WASM keeps onnxruntime-web working there
+        // and on Android Chrome, where a threaded/SharedArrayBuffer build would
+        // reject session creation.
         ort.env.wasm.numThreads = 1;
         ort.env.wasm.simd = true;
         ort.env.wasm.proxy = false;
@@ -282,10 +317,17 @@ async function getYoloSession(): Promise<import('onnxruntime-web').InferenceSess
         // imported from source code"). During dev we therefore let Vite serve
         // the same WASM artifacts from node_modules; production uses the
         // copied `public/ort/` files, which Vercel serves as static assets.
-        const isDev = import.meta.env.DEV;
-        ort.env.wasm.wasmPaths = isDev
+        const wasmBase = import.meta.env.DEV
           ? '/node_modules/onnxruntime-web/dist/'
           : '/ort/';
+        // Pin both filenames explicitly instead of passing a bare prefix. This
+        // guarantees the WASM-only, non-JSEP build is requested, so Android
+        // Chrome never probes for `*.jsep.*` / `*.asyncify.*` files that are
+        // not deployed and would otherwise abort the session silently.
+        ort.env.wasm.wasmPaths = {
+          mjs: `${wasmBase}ort-wasm-simd-threaded.mjs`,
+          wasm: `${wasmBase}ort-wasm-simd-threaded.wasm`,
+        };
 
         // Fetch once and pass the bytes to ORT. This avoids a separate HEAD
         // request (some static hosts reject HEAD) and avoids a double download.
@@ -325,7 +367,7 @@ export async function detectBanknotesWithYolo(
 ): Promise<YoloDetectionResult> {
   const meta = preprocessYoloLetterbox(canvas, YOLO_INPUT_SIZE);
   if (!meta) {
-    return { detections: [], available: false };
+    return { detections: [], available: false, maxConfidence: 0, error: 'Invalid canvas for YOLO preprocessing' };
   }
 
   const session = await getYoloSession();
@@ -333,6 +375,7 @@ export async function detectBanknotesWithYolo(
     return {
       detections: [],
       available: false,
+      maxConfidence: 0,
       ...(lastYoloError ? { error: lastYoloError } : {}),
     };
   }
@@ -350,14 +393,19 @@ export async function detectBanknotesWithYolo(
     const outputName = session.outputNames[0] ?? Object.keys(outputs)[0];
     const outputTensor = outputName ? outputs[outputName] : undefined;
     if (!outputTensor || !(outputTensor.data instanceof Float32Array)) {
-      return { detections: [], available: true, error: 'Empty YOLO output tensor' };
+      return {
+        detections: [],
+        available: true,
+        maxConfidence: 0,
+        error: 'Empty YOLO output tensor',
+      };
     }
 
-    const detections = parseYoloDetections(outputTensor.data, meta, options);
-    return { detections, available: true };
+    const parsed = parseYoloDetectionsWithStats(outputTensor.data, meta, options);
+    return { detections: parsed.detections, available: true, maxConfidence: parsed.maxConfidence };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error('[yoloOnnxDetector] YOLO inference failed:', err);
-    return { detections: [], available: false, error: msg };
+    return { detections: [], available: false, maxConfidence: 0, error: msg };
   }
 }

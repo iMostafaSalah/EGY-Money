@@ -3,7 +3,7 @@ import { referenceManifest } from '@/data/referenceManifest';
 import { computeStructuralSignature, computeVisualSignature, cosineSimilarity, cropCanvasToBanknote, euclideanDistance, nccSimilarity, type LightingMode } from './canvasForensics';
 export const MODEL_URL = '/models/egp_currency_tfjs/model.json';
 export const LABELS_URL = '/models/egp_currency_tfjs/labels.json';
-export interface Classification { id: string; confidence: number; probabilities: { id: string; score: number }[]; source: 'model' | 'heuristic'; note: string; modelError?: string }
+export interface Classification { id: string; confidence: number; probabilities: { id: string; score: number }[]; source: 'model' | 'heuristic'; note: string; modelError?: string; engine?: 'yolo' | 'tfjs'; fallbackReason?: string }
 const KAGGLE_LABEL_MAP: Record<string, string> = {
   '100_p': '100-paper',
   '10_p': '10-polymer',

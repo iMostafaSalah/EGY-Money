@@ -1231,37 +1231,80 @@ function toDetectedItemFromYolo(
 
 /**
  * Examiner-page helper: use the YOLO detector as the primary single-note
- * classifier, trying the four cardinal orientations when the model finds
- * nothing on the original frame (mobile photos are often rotated by 90°).
- * TF.js is only used when YOLO is unavailable or yields no detection at all.
+ * classifier. The acceptance threshold is deliberately lower than the
+ * multi-note `/audio` pipeline (0.22 vs 0.38) because a single centered note
+ * photographed at home often scores lower than a clean dataset crop, and the
+ * examiner flow has no total-value risk if one note is accepted.
+ *
+ * Before falling back to TF.js it tries:
+ *   1. the full frame,
+ *   2. 90°/180°/270° rotations (phones often store portrait pixels sideways),
+ *   3. a central 75% crop and its 90°/270° rotations.
+ *
+ * The returned classification always declares which engine produced it plus a
+ * short machine-readable fallback reason, so the UI never falls back silently.
  */
+export const EXAMINER_YOLO_CONFIDENCE = 0.22;
+const CENTRAL_CROP_BOX: BoundingBox = { x: 0.125, y: 0.125, w: 0.75, h: 0.75 };
+
 export async function classifyBanknoteWithYolo(
   canvas: HTMLCanvasElement,
 ): Promise<Classification> {
-  const firstPass = await detectBanknotesWithYolo(canvas);
-  let best = firstPass.available ? pickBestYoloDetection(firstPass.detections) : null;
+  const yoloOptions = { confidenceThreshold: EXAMINER_YOLO_CONFIDENCE };
+  const firstPass = await detectBanknotesWithYolo(canvas, yoloOptions);
+  const bestRef: { current: YoloDetection | null } = {
+    current: firstPass.available ? pickBestYoloDetection(firstPass.detections) : null,
+  };
+  let maxConfidence = firstPass.maxConfidence;
+  const loadError = firstPass.available ? '' : firstPass.error ?? 'unknown';
 
-  if (firstPass.available && !best) {
+  const consider = (rotation: HTMLCanvasElement): Promise<YoloDetection | null> =>
+    detectBanknotesWithYolo(rotation, yoloOptions).then((result) => {
+      if (result.maxConfidence > maxConfidence) maxConfidence = result.maxConfidence;
+      const detection = result.available ? pickBestYoloDetection(result.detections) : null;
+      if (detection && (!bestRef.current || detection.confidence > bestRef.current.confidence)) {
+        bestRef.current = detection;
+      }
+      return detection;
+    });
+
+  if (firstPass.available && !bestRef.current) {
     for (const angle of [90, 180, 270]) {
       const rotated = deskewCanvasByAngle(canvas, angle);
       if (rotated === canvas) continue;
-      const result = await detectBanknotesWithYolo(rotated);
-      const detection = pickBestYoloDetection(result.detections);
-      if (detection && (!best || detection.confidence > best.confidence)) {
-        best = detection;
-      }
-      if (best && best.confidence >= 0.6) break;
+      const detection = await consider(rotated);
+      if (detection && detection.confidence >= 0.6) break;
     }
   }
 
+  if (firstPass.available && !bestRef.current) {
+    const centralCrop = cropBoxToCanvas(canvas, CENTRAL_CROP_BOX);
+    await consider(centralCrop);
+    if (!bestRef.current) {
+      for (const angle of [90, 270]) {
+        const rotated = deskewCanvasByAngle(centralCrop, angle);
+        if (rotated === centralCrop) continue;
+        const detection = await consider(rotated);
+        if (detection && detection.confidence >= 0.6) break;
+      }
+    }
+  }
+
+  const best = bestRef.current;
   if (best) return yoloDetectionToClassification(best);
 
   const fallback = await classifyBanknoteWithTFJS(canvas);
+  const fallbackReason = firstPass.available
+    ? `YOLO 0 detections (maxConf=${maxConfidence.toFixed(3)})`
+    : `YOLO load error: ${loadError}`;
+  console.warn(`[multiBanknoteDetector] ${fallbackReason}; falling back to TF.js/heuristic.`);
   const reason = firstPass.available
-    ? 'لم يكتشف YOLO ورقة واضحة؛ تم الرجوع إلى مصنف TF.js الاحتياطي.'
+    ? 'لم يكتشف YOLO ورقة واضحة حتى بعد تدوير الإطار وقصّ المنطقة الوسطى؛ تم الرجوع إلى مصنف TF.js الاحتياطي.'
     : 'تعذر تحميل YOLO ONNX؛ تم الرجوع إلى مصنف TF.js الاحتياطي.';
   return {
     ...fallback,
+    engine: 'tfjs',
+    fallbackReason,
     note: `${reason} ${fallback.note}`,
   };
 }
