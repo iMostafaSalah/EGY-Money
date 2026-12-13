@@ -31,8 +31,12 @@ export const AUTO_SCAN_MIN_LUMINANCE = 35;
 export const AUTO_SCAN_MAX_LUMINANCE = 240;
 /** Laplacian variance below this reads as motion blur / misfocus. */
 export const AUTO_SCAN_MIN_SHARPNESS = 45;
-/** Safety margin added around the YOLO box when auto-tightening the capture. */
-export const AUTO_SCAN_TIGHTEN_MARGIN = 0.05;
+/**
+ * Safety margin added around the YOLO box when auto-tightening the capture.
+ * 12% keeps a natural border on all four edges, which the YOLO detector needs
+ * (edge-to-edge crops look out of distribution and can score 0 detections).
+ */
+export const AUTO_SCAN_TIGHTEN_MARGIN = 0.12;
 
 export type AutoScanPhase = 'searching' | 'aligning' | 'locked';
 

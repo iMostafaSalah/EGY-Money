@@ -277,10 +277,12 @@ describe('computeBoxIoU', () => {
 });
 
 describe('computeAutoTightenRegion', () => {
-  it('expands the YOLO box to a 2.1:1 region with a 5% margin', () => {
+  it('expands the YOLO box to a 2.1:1 region with a 12% margin', () => {
     const region = computeAutoTightenRegion({ x: 0.3, y: 0.3, w: 0.4, h: 0.19 });
     expect(region).not.toBeNull();
     expect(region!.w / region!.h).toBeCloseTo(2.1, 2);
+    // 0.4 * (1 + 2 * 0.12) = 0.496 — the note keeps a natural border.
+    expect(region!.w).toBeCloseTo(0.496, 3);
     expect(region!.w).toBeGreaterThan(0.4);
     expect(region!.x).toBeGreaterThanOrEqual(0);
     expect(region!.y).toBeGreaterThanOrEqual(0);

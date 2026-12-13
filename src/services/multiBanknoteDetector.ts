@@ -11,6 +11,7 @@ import {
   pickBestYoloDetection,
   yoloDetectionToClassification,
   type YoloDetection,
+  type YoloDetectionResult,
 } from './yoloOnnxDetector';
 
 export interface BoundingBox {
@@ -1230,6 +1231,90 @@ function toDetectedItemFromYolo(
 }
 
 /**
+ * Share of the padded canvas width/height occupied by the source image. 0.6
+ * leaves ~20% of the image's own size as neutral border on every side, which is
+ * the context YOLOv8 saw during training.
+ */
+export const EXAMINER_CONTEXT_FILL_RATIO = 0.6;
+/** Neutral gray used by the training letterbox; keeps the corners unambiguous. */
+export const EXAMINER_CONTEXT_PADDING_COLOR = 'rgb(114, 114, 114)';
+
+export interface PaddedContextLayout {
+  canvasWidth: number;
+  canvasHeight: number;
+  dx: number;
+  dy: number;
+  drawWidth: number;
+  drawHeight: number;
+}
+
+/**
+ * Pure geometry for the padded-context retry: the source is drawn unscaled and
+ * centered inside a larger canvas that preserves its aspect ratio, so all four
+ * note edges gain visible background. Returns `null` when the input is too
+ * small or the fill ratio would leave no border.
+ */
+export function computePaddedContextLayout(
+  width: number,
+  height: number,
+  fillRatio = EXAMINER_CONTEXT_FILL_RATIO,
+): PaddedContextLayout | null {
+  if (!Number.isFinite(width) || !Number.isFinite(height)) return null;
+  if (width < 8 || height < 8) return null;
+  if (!Number.isFinite(fillRatio) || fillRatio <= 0.2 || fillRatio >= 1) return null;
+
+  const canvasWidth = Math.round(width / fillRatio);
+  const canvasHeight = Math.round(height / fillRatio);
+  const dx = Math.floor((canvasWidth - width) / 2);
+  const dy = Math.floor((canvasHeight - height) / 2);
+  if (dx < 1 || dy < 1) return null;
+
+  return { canvasWidth, canvasHeight, dx, dy, drawWidth: width, drawHeight: height };
+}
+
+/**
+ * Builds the padded-context canvas used when a note is cropped edge-to-edge
+ * (mobile wide camera / Auto-Scan). Returns `null` when a 2D context is
+ * unavailable so callers can skip the pass instead of feeding a blank frame to
+ * the detector.
+ */
+export function createPaddedContextCanvas(
+  source: HTMLCanvasElement,
+  fillRatio = EXAMINER_CONTEXT_FILL_RATIO,
+): HTMLCanvasElement | null {
+  try {
+    const layout = computePaddedContextLayout(source.width, source.height, fillRatio);
+    if (!layout) return null;
+    const out = document.createElement('canvas');
+    out.width = layout.canvasWidth;
+    out.height = layout.canvasHeight;
+    const ctx = out.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = EXAMINER_CONTEXT_PADDING_COLOR;
+    ctx.fillRect(0, 0, layout.canvasWidth, layout.canvasHeight);
+    ctx.drawImage(source, layout.dx, layout.dy, layout.drawWidth, layout.drawHeight);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Injection seam for the examiner retry ladder. Production uses the defaults
+ * below; tests override the hooks to assert pass order without a real canvas.
+ */
+export interface ExaminerYoloRuntime {
+  detect: (
+    canvas: HTMLCanvasElement,
+    options: { confidenceThreshold: number },
+  ) => Promise<YoloDetectionResult>;
+  rotate: (canvas: HTMLCanvasElement, angleDeg: number) => HTMLCanvasElement;
+  centralCrop: (canvas: HTMLCanvasElement) => HTMLCanvasElement;
+  paddedContext: (canvas: HTMLCanvasElement) => HTMLCanvasElement | null;
+  fallback: (canvas: HTMLCanvasElement) => Promise<Classification>;
+}
+
+/**
  * Examiner-page helper: use the YOLO detector as the primary single-note
  * classifier. The acceptance threshold is deliberately lower than the
  * multi-note `/audio` pipeline (0.22 vs 0.38) because a single centered note
@@ -1239,7 +1324,10 @@ function toDetectedItemFromYolo(
  * Before falling back to TF.js it tries:
  *   1. the full frame,
  *   2. 90°/180°/270° rotations (phones often store portrait pixels sideways),
- *   3. a central 75% crop and its 90°/270° rotations.
+ *   3. a padded-context copy (source at ~60% of the frame, neutral gray border)
+ *      and its 90°/180°/270° rotations — mobile wide captures crop the note
+ *      edge-to-edge, which is out of the training distribution,
+ *   4. a central 75% crop and its 90°/270° rotations.
  *
  * The returned classification always declares which engine produced it plus a
  * short machine-readable fallback reason, so the UI never falls back silently.
@@ -1249,17 +1337,26 @@ const CENTRAL_CROP_BOX: BoundingBox = { x: 0.125, y: 0.125, w: 0.75, h: 0.75 };
 
 export async function classifyBanknoteWithYolo(
   canvas: HTMLCanvasElement,
+  runtime: Partial<ExaminerYoloRuntime> = {},
 ): Promise<Classification> {
+  const rt: ExaminerYoloRuntime = {
+    detect: runtime.detect ?? detectBanknotesWithYolo,
+    rotate: runtime.rotate ?? deskewCanvasByAngle,
+    centralCrop: runtime.centralCrop ?? ((input) => cropBoxToCanvas(input, CENTRAL_CROP_BOX)),
+    paddedContext: runtime.paddedContext ?? createPaddedContextCanvas,
+    fallback: runtime.fallback ?? classifyBanknoteWithTFJS,
+  };
+
   const yoloOptions = { confidenceThreshold: EXAMINER_YOLO_CONFIDENCE };
-  const firstPass = await detectBanknotesWithYolo(canvas, yoloOptions);
+  const firstPass = await rt.detect(canvas, yoloOptions);
   const bestRef: { current: YoloDetection | null } = {
     current: firstPass.available ? pickBestYoloDetection(firstPass.detections) : null,
   };
   let maxConfidence = firstPass.maxConfidence;
   const loadError = firstPass.available ? '' : firstPass.error ?? 'unknown';
 
-  const consider = (rotation: HTMLCanvasElement): Promise<YoloDetection | null> =>
-    detectBanknotesWithYolo(rotation, yoloOptions).then((result) => {
+  const consider = (candidate: HTMLCanvasElement): Promise<YoloDetection | null> =>
+    rt.detect(candidate, yoloOptions).then((result) => {
       if (result.maxConfidence > maxConfidence) maxConfidence = result.maxConfidence;
       const detection = result.available ? pickBestYoloDetection(result.detections) : null;
       if (detection && (!bestRef.current || detection.confidence > bestRef.current.confidence)) {
@@ -1270,19 +1367,37 @@ export async function classifyBanknoteWithYolo(
 
   if (firstPass.available && !bestRef.current) {
     for (const angle of [90, 180, 270]) {
-      const rotated = deskewCanvasByAngle(canvas, angle);
+      const rotated = rt.rotate(canvas, angle);
       if (rotated === canvas) continue;
       const detection = await consider(rotated);
       if (detection && detection.confidence >= 0.6) break;
     }
   }
 
+  // Edge-to-edge crops (wide 2.1:1 camera, Auto-Scan) hide the note's border, so
+  // YOLO sees no background context. Re-run with the note centered on a neutral
+  // gray canvas before giving up on the detector.
   if (firstPass.available && !bestRef.current) {
-    const centralCrop = cropBoxToCanvas(canvas, CENTRAL_CROP_BOX);
+    const padded = rt.paddedContext(canvas);
+    if (padded && padded !== canvas) {
+      await consider(padded);
+      if (!bestRef.current) {
+        for (const angle of [90, 180, 270]) {
+          const rotated = rt.rotate(padded, angle);
+          if (rotated === padded) continue;
+          const detection = await consider(rotated);
+          if (detection && detection.confidence >= 0.6) break;
+        }
+      }
+    }
+  }
+
+  if (firstPass.available && !bestRef.current) {
+    const centralCrop = rt.centralCrop(canvas);
     await consider(centralCrop);
     if (!bestRef.current) {
       for (const angle of [90, 270]) {
-        const rotated = deskewCanvasByAngle(centralCrop, angle);
+        const rotated = rt.rotate(centralCrop, angle);
         if (rotated === centralCrop) continue;
         const detection = await consider(rotated);
         if (detection && detection.confidence >= 0.6) break;
@@ -1293,13 +1408,13 @@ export async function classifyBanknoteWithYolo(
   const best = bestRef.current;
   if (best) return yoloDetectionToClassification(best);
 
-  const fallback = await classifyBanknoteWithTFJS(canvas);
+  const fallback = await rt.fallback(canvas);
   const fallbackReason = firstPass.available
     ? `YOLO 0 detections (maxConf=${maxConfidence.toFixed(3)})`
     : `YOLO load error: ${loadError}`;
   console.warn(`[multiBanknoteDetector] ${fallbackReason}; falling back to TF.js/heuristic.`);
   const reason = firstPass.available
-    ? 'لم يكتشف YOLO ورقة واضحة حتى بعد تدوير الإطار وقصّ المنطقة الوسطى؛ تم الرجوع إلى مصنف TF.js الاحتياطي.'
+    ? 'لم يكتشف YOLO ورقة واضحة حتى بعد تدوير الإطار، وإضافة هامش حول الورقة، وقصّ المنطقة الوسطى؛ تم الرجوع إلى مصنف TF.js الاحتياطي.'
     : 'تعذر تحميل YOLO ONNX؛ تم الرجوع إلى مصنف TF.js الاحتياطي.';
   return {
     ...fallback,
