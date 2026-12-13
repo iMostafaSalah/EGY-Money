@@ -31,6 +31,20 @@ export function fuseEvidence(
   serialTampering?: SerialTamperingReport | null,
 ): DecisionResult {
   const chrono = chronology ? checkChronologicalConsistency(chronology.issueYear, chronology.governorName) : null;
+  // An unrecognized denomination must never be scored: a guessed note id would
+  // drive prefix/catalog mismatch penalties and false suspicion alerts.
+  if (classification.unrecognized) {
+    return {
+      verdict: 'inconclusive',
+      score: 0,
+      visualScore: 0,
+      manualScore: 0,
+      headline: 'غير حاسم — لم يتم التعرف على العملة',
+      reasons: [
+        'لم يتم التعرف على فئة العملة بوضوح. أعد التصوير في إضاءة أوضح وتأكد من ظهور العملة كاملة داخل الإطار. لا تُطبَّق مؤشرات اشتباه دون فئة مؤكدة.',
+      ],
+    };
+  }
   if(chrono && chrono.checked && !chrono.consistent) {
     return {verdict:'suspicious',score:25,visualScore:25,manualScore:0,headline:'مؤشرات اشتباه — نسبة التطابق 25%',reasons:[chrono.note]};
   }

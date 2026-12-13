@@ -38,6 +38,16 @@ export interface MultiBanknoteDetectionResult {
   notes: DetectedNoteItem[];
   totalEgp: number;
   isMultiNote: boolean;
+  /**
+   * YOLO detector outcome for this frame. `hit` means the ONNX model accepted
+   * at least one note; `miss` means it ran but returned nothing above the
+   * acceptance gate (the legacy heuristic guess below is advisory only);
+   * `unavailable` means the ONNX runtime failed to load.
+   */
+  yoloStatus?: 'hit' | 'miss' | 'unavailable';
+  /** Highest YOLO class score seen when the model ran, even below the gate. */
+  yoloMaxConfidence?: number;
+  yoloError?: string;
 }
 
 export function sumDetectedBanknotes(notes: { value: number }[]): number {
@@ -1311,7 +1321,6 @@ export interface ExaminerYoloRuntime {
   rotate: (canvas: HTMLCanvasElement, angleDeg: number) => HTMLCanvasElement;
   centralCrop: (canvas: HTMLCanvasElement) => HTMLCanvasElement;
   paddedContext: (canvas: HTMLCanvasElement) => HTMLCanvasElement | null;
-  fallback: (canvas: HTMLCanvasElement) => Promise<Classification>;
 }
 
 /**
@@ -1321,7 +1330,7 @@ export interface ExaminerYoloRuntime {
  * photographed at home often scores lower than a clean dataset crop, and the
  * examiner flow has no total-value risk if one note is accepted.
  *
- * Before falling back to TF.js it tries:
+ * Before returning an unrecognized classification it tries:
  *   1. the full frame,
  *   2. 90°/180°/270° rotations (phones often store portrait pixels sideways),
  *   3. a padded-context copy (source at ~60% of the frame, neutral gray border)
@@ -1329,8 +1338,11 @@ export interface ExaminerYoloRuntime {
  *      edge-to-edge, which is out of the training distribution,
  *   4. a central 75% crop and its 90°/270° rotations.
  *
- * The returned classification always declares which engine produced it plus a
- * short machine-readable fallback reason, so the UI never falls back silently.
+ * There is deliberately no TF.js fallback: the legacy classifier guesses
+ * 100/200 EGP notes as 5 EGP often enough to corrupt prefix validation and
+ * raise false suspicion alerts. When every pass misses, the result is marked
+ * `unrecognized` with a diagnostic `fallbackReason` so the UI can ask for a
+ * retake instead of presenting a guess.
  */
 export const EXAMINER_YOLO_CONFIDENCE = 0.22;
 const CENTRAL_CROP_BOX: BoundingBox = { x: 0.125, y: 0.125, w: 0.75, h: 0.75 };
@@ -1344,7 +1356,6 @@ export async function classifyBanknoteWithYolo(
     rotate: runtime.rotate ?? deskewCanvasByAngle,
     centralCrop: runtime.centralCrop ?? ((input) => cropBoxToCanvas(input, CENTRAL_CROP_BOX)),
     paddedContext: runtime.paddedContext ?? createPaddedContextCanvas,
-    fallback: runtime.fallback ?? classifyBanknoteWithTFJS,
   };
 
   const yoloOptions = { confidenceThreshold: EXAMINER_YOLO_CONFIDENCE };
@@ -1408,19 +1419,22 @@ export async function classifyBanknoteWithYolo(
   const best = bestRef.current;
   if (best) return yoloDetectionToClassification(best);
 
-  const fallback = await rt.fallback(canvas);
+  // No TF.js fallback: a guessed denomination here would poison prefix
+  // validation and produce false suspicion alerts. Return an explicit
+  // unrecognized state with the exact detector diagnostic instead.
   const fallbackReason = firstPass.available
     ? `YOLO 0 detections (maxConf=${maxConfidence.toFixed(3)})`
     : `YOLO load error: ${loadError}`;
-  console.warn(`[multiBanknoteDetector] ${fallbackReason}; falling back to TF.js/heuristic.`);
-  const reason = firstPass.available
-    ? 'لم يكتشف YOLO ورقة واضحة حتى بعد تدوير الإطار، وإضافة هامش حول الورقة، وقصّ المنطقة الوسطى؛ تم الرجوع إلى مصنف TF.js الاحتياطي.'
-    : 'تعذر تحميل YOLO ONNX؛ تم الرجوع إلى مصنف TF.js الاحتياطي.';
+  console.warn(`[multiBanknoteDetector] ${fallbackReason}; returning unrecognized state (no TF.js fallback).`);
   return {
-    ...fallback,
-    engine: 'tfjs',
+    id: '',
+    confidence: 0,
+    probabilities: [],
+    source: 'model',
+    engine: 'yolo',
+    unrecognized: true,
     fallbackReason,
-    note: `${reason} ${fallback.note}`,
+    note: 'لم يتم التعرف على العملة بوضوح. أعد التصوير في إضاءة أوضح وتأكد من ظهور العملة كاملة داخل الإطار. لم يُستخدم أي تقدير بديل.',
   };
 }
 
@@ -1435,6 +1449,13 @@ export async function detectBanknotesPreservingSingle(
   // splitter below. The legacy pipeline is kept only as a fallback for
   // browsers where the ONNX/WASM runtime cannot initialise.
   const yolo = await detectBanknotesWithYolo(canvas);
+  // Diagnostic status for callers that must not present a legacy guess as a
+  // recognition result (e.g. the /audio assistant).
+  const yoloFallbackStatus = {
+    yoloStatus: yolo.available ? ('miss' as const) : ('unavailable' as const),
+    yoloMaxConfidence: yolo.maxConfidence,
+    ...(yolo.error ? { yoloError: yolo.error } : {}),
+  };
   if (yolo.available && yolo.detections.length) {
     const items = yolo.detections
       .map((detection) => toDetectedItemFromYolo(detection, canvas))
@@ -1446,6 +1467,8 @@ export async function detectBanknotesPreservingSingle(
         notes: deduped,
         totalEgp: sumDetectedBanknotes(deduped),
         isMultiNote: deduped.length > 1,
+        yoloStatus: 'hit',
+        yoloMaxConfidence: yolo.maxConfidence,
       };
     }
   }
@@ -1500,6 +1523,7 @@ export async function detectBanknotesPreservingSingle(
         notes: filtered,
         totalEgp: sumDetectedBanknotes(filtered),
         isMultiNote: true,
+        ...yoloFallbackStatus,
       };
     }
   }
@@ -1512,5 +1536,6 @@ export async function detectBanknotesPreservingSingle(
     notes,
     totalEgp: sumDetectedBanknotes(notes),
     isMultiNote: false,
+    ...yoloFallbackStatus,
   };
 }

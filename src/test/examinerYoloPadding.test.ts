@@ -4,14 +4,7 @@ import {
   computePaddedContextLayout,
   type ExaminerYoloRuntime,
 } from '@/services/multiBanknoteDetector';
-import type { Classification } from '@/services/tfjsClassifier';
 import type { YoloDetection, YoloDetectionResult } from '@/services/yoloOnnxDetector';
-
-/**
- * Regression coverage for the padded-context retry: mobile wide captures / Auto
- * Scan crop the note edge-to-edge, so YOLO can return 0 detections on the full
- * frame even though the same note is recognized once a neutral border is added.
- */
 
 function stubCanvas(width: number, height: number): HTMLCanvasElement {
   return { width, height } as HTMLCanvasElement;
@@ -35,14 +28,6 @@ function emptyResult(maxConfidence = 0.001): YoloDetectionResult {
   return { detections: [], available: true, maxConfidence };
 }
 
-const fallbackClassification: Classification = {
-  id: '50-paper',
-  confidence: 0.44,
-  probabilities: [{ id: '50-paper', score: 0.44 }],
-  source: 'heuristic',
-  note: 'TF.js heuristic fallback',
-};
-
 interface Harness {
   runtime: ExaminerYoloRuntime;
   events: string[];
@@ -50,7 +35,6 @@ interface Harness {
   rotate: ReturnType<typeof vi.fn>;
   centralCrop: ReturnType<typeof vi.fn>;
   detect: ReturnType<typeof vi.fn>;
-  fallback: ReturnType<typeof vi.fn>;
 }
 
 const source = stubCanvas(768, 366);
@@ -94,19 +78,13 @@ function makeHarness(
     return detectResult(canvas);
   });
 
-  const fallback = vi.fn(async (): Promise<Classification> => {
-    events.push('fallback');
-    return fallbackClassification;
-  });
-
   return {
-    runtime: { detect, rotate, centralCrop, paddedContext: pad, fallback },
+    runtime: { detect, rotate, centralCrop, paddedContext: pad },
     events,
     pad,
     rotate,
     centralCrop,
     detect,
-    fallback,
   };
 }
 
@@ -122,7 +100,6 @@ describe('computePaddedContextLayout', () => {
       drawHeight: 366,
     });
 
-    // The note keeps ~60% of the canvas on both axes, i.e. a border on all sides.
     expect(layout!.drawWidth / layout!.canvasWidth).toBeCloseTo(0.6, 2);
     expect(layout!.drawHeight / layout!.canvasHeight).toBeCloseTo(0.6, 2);
     expect(layout!.dx).toBeGreaterThan(0);
@@ -153,21 +130,16 @@ describe('classifyBanknoteWithYolo padded-context retry', () => {
     expect(harness.pad).toHaveBeenCalledTimes(1);
     expect(harness.pad).toHaveBeenCalledWith(source);
     expect(events).toContain('detect:padded');
-
-    // Padding is attempted only after the full frame and its rotations fail.
     expect(events.indexOf('detect:padded')).toBeGreaterThan(events.indexOf('detect:full'));
     expect(events.indexOf('detect:padded')).toBeGreaterThan(events.indexOf('rotate:full:270'));
-    expect(harness.detect).toHaveBeenCalledTimes(5); // full + 3 rotations + padded
-
-    // A padded hit wins before the central crop and before TF.js.
+    expect(harness.detect).toHaveBeenCalledTimes(5);
     expect(harness.centralCrop).not.toHaveBeenCalled();
-    expect(harness.fallback).not.toHaveBeenCalled();
     expect(result.engine).toBe('yolo');
     expect(result.id).toBe('100-paper');
     expect(result.confidence).toBeCloseTo(0.91, 3);
   });
 
-  it('tries the padded rotations, then the central crop, then TF.js when all fail', async () => {
+  it('tries the padded rotations, then the central crop, then returns unrecognized when all fail', async () => {
     const events: string[] = [];
     const harness = makeHarness(events, () => emptyResult(0.002));
 
@@ -184,15 +156,12 @@ describe('classifyBanknoteWithYolo padded-context retry', () => {
       .filter(({ event }) => event.startsWith('detect:padded@'));
     expect(paddedRotations).toHaveLength(3);
     expect(paddedDetect).toBeLessThan(paddedRotations[0]!.index);
-
-    // Only after the padded passes come up empty do we crop and fall back.
     expect(paddedRotations[2]!.index).toBeLessThan(events.indexOf('centralCrop'));
     expect(events.indexOf('centralCrop')).toBeLessThan(events.indexOf('detect:central'));
-    expect(events.indexOf('detect:central')).toBeLessThan(events.indexOf('fallback'));
 
     expect(harness.centralCrop).toHaveBeenCalledTimes(1);
-    expect(harness.fallback).toHaveBeenCalledTimes(1);
-    expect(result.engine).toBe('tfjs');
+    expect(result.engine).toBe('yolo');
+    expect(result.confidence).toBe(0);
     expect(result.fallbackReason).toBe('YOLO 0 detections (maxConf=0.002)');
   });
 
@@ -205,7 +174,7 @@ describe('classifyBanknoteWithYolo padded-context retry', () => {
     expect(harness.pad).toHaveBeenCalledTimes(1);
     expect(events).not.toContain('detect:padded');
     expect(harness.centralCrop).toHaveBeenCalledTimes(1);
-    expect(harness.fallback).toHaveBeenCalledTimes(1);
-    expect(result.engine).toBe('tfjs');
+    expect(result.engine).toBe('yolo');
+    expect(result.confidence).toBe(0);
   });
 });
